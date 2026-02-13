@@ -18,7 +18,8 @@ const (
 
 // State tracks which MRs have already been notified
 type State struct {
-	KnownApprovals map[string]bool `json:"known_approvals"` // Key: "projectID:mrIID"
+	KnownApprovals map[string]bool `json:"known_approvals"`   // Key: "projectID:mrIID"
+	LastSeenNoteID map[string]int  `json:"last_seen_note_id"` // Key: "projectID:mrIID" -> last note ID seen
 }
 
 func main() {
@@ -35,7 +36,7 @@ func main() {
 		gitlabURL = defaultGitLabURL
 	}
 
-	fmt.Printf("🔭 Watching for MR approvals across all projects (polling every %d seconds)...\n", defaultPollingSeconds)
+	fmt.Printf("🔭 Watching for MR approvals and comments across all projects (polling every %d seconds)...\n", defaultPollingSeconds)
 
 	// Load persistent state
 	state := loadState()
@@ -49,6 +50,7 @@ func main() {
 
 	for {
 		checkMergeRequests(git, state)
+		checkComments(git, state)
 		saveState(state)
 		time.Sleep(defaultPollingSeconds * time.Second)
 	}
@@ -90,9 +92,25 @@ func checkMergeRequests(git *gitlab.Client, state *State) {
 		isApproved := len(approvals.ApprovedBy) > 0
 
 		if isApproved && !state.KnownApprovals[mrKey] {
-			// New approval! Send notification
+			// New approval! Send notification with approver names
 			projectPath := mr.References.Full[:len(mr.References.Full)-len(fmt.Sprintf("!%d", mr.IID))-1]
-			msg := fmt.Sprintf("%s !%d '%s' has been approved!", projectPath, mr.IID, mr.Title)
+
+			// Get approver usernames
+			approverNames := make([]string, 0, len(approvals.ApprovedBy))
+			for _, approver := range approvals.ApprovedBy {
+				approverNames = append(approverNames, "@"+approver.User.Username)
+			}
+
+			var approverList string
+			if len(approverNames) == 1 {
+				approverList = approverNames[0]
+			} else if len(approverNames) == 2 {
+				approverList = approverNames[0] + " and " + approverNames[1]
+			} else {
+				approverList = fmt.Sprintf("%s and %d others", approverNames[0], len(approverNames)-1)
+			}
+
+			msg := fmt.Sprintf("%s !%d '%s' has been approved by %s!", projectPath, mr.IID, mr.Title, approverList)
 			fmt.Println("🚀 " + msg)
 
 			err := beeep.Notify("GitLab Approval", msg, "")
@@ -105,9 +123,111 @@ func checkMergeRequests(git *gitlab.Client, state *State) {
 	}
 }
 
+func checkComments(git *gitlab.Client, state *State) {
+	// Get all open MRs created by the authenticated user across all projects
+	opts := &gitlab.ListMergeRequestsOptions{
+		State: gitlab.Ptr("opened"),
+		Scope: gitlab.Ptr("created_by_me"),
+		ListOptions: gitlab.ListOptions{
+			PerPage: 100,
+		},
+	}
+
+	mrs, resp, err := git.MergeRequests.ListMergeRequests(opts)
+	if err != nil {
+		fmt.Printf("⚠️  Error fetching merge requests for comments: %v\n", err)
+		return
+	}
+
+	if resp.StatusCode != 200 {
+		fmt.Printf("⚠️  Unexpected status code for comments: %d\n", resp.StatusCode)
+		return
+	}
+
+	// Get current user info to filter out own comments
+	currentUser, _, err := git.Users.CurrentUser()
+	if err != nil {
+		fmt.Printf("⚠️  Error fetching current user: %v\n", err)
+		return
+	}
+
+	// Check each MR for new comments
+	for _, mr := range mrs {
+		mrKey := fmt.Sprintf("%d:%d", mr.ProjectID, mr.IID)
+
+		// Get all notes for this MR
+		notesOpts := &gitlab.ListMergeRequestNotesOptions{
+			Sort:    gitlab.Ptr("asc"),
+			OrderBy: gitlab.Ptr("created_at"),
+			ListOptions: gitlab.ListOptions{
+				PerPage: 100,
+			},
+		}
+
+		notes, _, err := git.Notes.ListMergeRequestNotes(mr.ProjectID, mr.IID, notesOpts)
+		if err != nil {
+			fmt.Printf("⚠️  Error fetching notes for MR !%d in project %d: %v\n", mr.IID, mr.ProjectID, err)
+			continue
+		}
+
+		// Find new notes since last check
+		lastSeenID := state.LastSeenNoteID[mrKey]
+		newComments := []string{}
+
+		for _, note := range notes {
+			// Skip if we've already seen this note
+			if note.ID <= lastSeenID {
+				continue
+			}
+
+			// Skip system notes (like "assigned to", "merged", etc.)
+			if note.System {
+				continue
+			}
+
+			// Skip our own comments
+			if note.Author.ID == currentUser.ID {
+				// Still update the last seen ID
+				if note.ID > state.LastSeenNoteID[mrKey] {
+					state.LastSeenNoteID[mrKey] = note.ID
+				}
+				continue
+			}
+
+			// New comment from someone else!
+			newComments = append(newComments, fmt.Sprintf("@%s", note.Author.Username))
+
+			// Update last seen ID
+			if note.ID > state.LastSeenNoteID[mrKey] {
+				state.LastSeenNoteID[mrKey] = note.ID
+			}
+		}
+
+		// Send notification if there are new comments
+		if len(newComments) > 0 {
+			projectPath := mr.References.Full[:len(mr.References.Full)-len(fmt.Sprintf("!%d", mr.IID))-1]
+
+			var msg string
+			if len(newComments) == 1 {
+				msg = fmt.Sprintf("%s commented on %s !%d '%s'", newComments[0], projectPath, mr.IID, mr.Title)
+			} else {
+				msg = fmt.Sprintf("%d new comments on %s !%d '%s'", len(newComments), projectPath, mr.IID, mr.Title)
+			}
+
+			fmt.Println("💬 " + msg)
+
+			err := beeep.Notify("GitLab Comment", msg, "")
+			if err != nil {
+				fmt.Printf("⚠️  Error sending notification: %v\n", err)
+			}
+		}
+	}
+}
+
 func loadState() *State {
 	state := &State{
 		KnownApprovals: make(map[string]bool),
+		LastSeenNoteID: make(map[string]int),
 	}
 
 	data, err := os.ReadFile(stateFile)
