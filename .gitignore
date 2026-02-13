@@ -1,0 +1,4 @@
+./bin
+.gitwatch_state.json
+gitwatch
+.env
