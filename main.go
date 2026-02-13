@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/gen2brain/beeep"
-	"github.com/xanzy/go-gitlab"
+	gitlab "gitlab.com/gitlab-org/api/client-go"
 )
 
 const (
@@ -18,8 +18,8 @@ const (
 
 // State tracks which MRs have already been notified
 type State struct {
-	KnownApprovals map[string]bool `json:"known_approvals"`   // Key: "projectID:mrIID"
-	LastSeenNoteID map[string]int  `json:"last_seen_note_id"` // Key: "projectID:mrIID" -> last note ID seen
+	KnownApprovals map[string]bool  `json:"known_approvals"`   // Key: "projectID:mrIID"
+	LastSeenNoteID map[string]int64 `json:"last_seen_note_id"` // Key: "projectID:mrIID" -> last note ID seen
 }
 
 func main() {
@@ -227,7 +227,7 @@ func checkComments(git *gitlab.Client, state *State) {
 func loadState() *State {
 	state := &State{
 		KnownApprovals: make(map[string]bool),
-		LastSeenNoteID: make(map[string]int),
+		LastSeenNoteID: make(map[string]int64),
 	}
 
 	data, err := os.ReadFile(stateFile)
